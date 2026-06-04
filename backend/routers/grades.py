@@ -132,14 +132,17 @@ async def override_score(
     qg.score = new_score
     qg.flagged = False
 
-    # Audit log
-    db.add(ScoreChange(
-        submission_id=submission_id,
-        question_key=question_key,
-        old_score=old_score,
-        new_score=new_score,
-        source="override"
-    ))
+    # Audit log — skip when the score is identical (debounced auto-save can fire
+    # multiple times with the same value as the TA tabs around; we don't want
+    # rows of "75 → 75" cluttering the history).
+    if old_score != new_score:
+        db.add(ScoreChange(
+            submission_id=submission_id,
+            question_key=question_key,
+            old_score=old_score,
+            new_score=new_score,
+            source="override"
+        ))
 
     # Recompute total
     sub_result = await db.execute(

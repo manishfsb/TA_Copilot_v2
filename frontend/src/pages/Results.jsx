@@ -50,24 +50,72 @@ export default function Results() {
     }
   }, [stillGrading, submissionId])
 
+  // Optimistic auto-save: patch the local submission so the header total updates the
+  // same render, send the PATCH in the background, reconcile on success, roll back the
+  // edited field (only) on failure. Returns ok so the input can show Saving/Saved/Error.
   const handleOverride = async (questionKey, newScore) => {
-    const res = await fetch(
-      `${API}/grades/submission/${submissionId}/override?question_key=${encodeURIComponent(questionKey)}&new_score=${newScore}`,
-      { method: 'PATCH' }
-    )
-    if (res.ok) {
-      setOverrideMsg('Score updated.')
-      fetchSubmission()
-      setTimeout(() => setOverrideMsg(''), 2000)
+    let prevScore
+    setSubmission((prev) => {
+      if (!prev) return prev
+      const next_grades = prev.question_grades.map((g) => {
+        if (g.question_key !== questionKey) return g
+        prevScore = g.score
+        return { ...g, score: newScore, flagged: false }
+      })
+      const next_total = next_grades.reduce((sum, g) => sum + (g.score ?? 0), 0)
+      return { ...prev, question_grades: next_grades, total_score: next_total }
+    })
+
+    try {
+      const res = await fetch(
+        `${API}/grades/submission/${submissionId}/override?question_key=${encodeURIComponent(questionKey)}&new_score=${newScore}`,
+        { method: 'PATCH' },
+      )
+      if (!res.ok) throw new Error('override failed')
+      fetchSubmission()   // reconcile server-recomputed flags/status
+      return true
+    } catch {
+      setSubmission((prev) => {
+        if (!prev) return prev
+        const next_grades = prev.question_grades.map((g) =>
+          g.question_key === questionKey ? { ...g, score: prevScore } : g
+        )
+        const next_total = next_grades.reduce((sum, g) => sum + (g.score ?? 0), 0)
+        return { ...prev, question_grades: next_grades, total_score: next_total }
+      })
+      return false
     }
   }
 
   const handleFeedback = async (questionKey, feedback) => {
-    await fetch(
-      `${API}/grades/submission/${submissionId}/feedback?question_key=${encodeURIComponent(questionKey)}&feedback=${encodeURIComponent(feedback)}`,
-      { method: 'PATCH' }
-    )
-    // Quiet save - no toast. The textarea blur is the user's confirmation.
+    let prevFeedback
+    setSubmission((prev) => {
+      if (!prev) return prev
+      return {
+        ...prev,
+        question_grades: prev.question_grades.map((g) => {
+          if (g.question_key !== questionKey) return g
+          prevFeedback = g.ta_feedback
+          return { ...g, ta_feedback: feedback }
+        }),
+      }
+    })
+    try {
+      const res = await fetch(
+        `${API}/grades/submission/${submissionId}/feedback?question_key=${encodeURIComponent(questionKey)}&feedback=${encodeURIComponent(feedback)}`,
+        { method: 'PATCH' },
+      )
+      if (!res.ok) throw new Error('feedback failed')
+      return true
+    } catch {
+      setSubmission((prev) => prev ? ({
+        ...prev,
+        question_grades: prev.question_grades.map((g) =>
+          g.question_key === questionKey ? { ...g, ta_feedback: prevFeedback } : g
+        ),
+      }) : prev)
+      return false
+    }
   }
 
   if (loading) return <StatsLoader title="Loading paper" />

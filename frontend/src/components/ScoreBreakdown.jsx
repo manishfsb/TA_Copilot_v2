@@ -1,4 +1,12 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
+
+const SAVE_DEBOUNCE_MS = 800
+const SAVED_FADE_MS = 1500
+
+// Mirror of backend CONFIDENCE_THRESHOLD (backend/config.py). Used purely for the
+// per-question chip tint, not for any logic — drives a *persistent* "this question
+// was hard for OCR" hint that stays red even after the TA edits the score.
+const LOW_CONFIDENCE_THRESHOLD = 0.75
 
 export default function ScoreBreakdown({ questionGrades, rubricMap = {}, onOverride, onFeedback }) {
   const count = questionGrades?.length || 0
@@ -20,23 +28,6 @@ export default function ScoreBreakdown({ questionGrades, rubricMap = {}, onOverr
   const label = (q.problem_label || q.question_key) + (q.sub_part ? ` (${q.sub_part})` : '')
   const go = (i) => setCurrent(Math.max(0, Math.min(count - 1, i)))
 
-  // Navigate on pointer-down rather than click: committing a score fires an async
-  // override whose "Score updated" toast shifts the layout, which can move the button
-  // out from under a click and swallow it (so you'd have to click twice). Acting on
-  // pointer-down - and flushing the focused score/feedback edit ourselves - means a
-  // single press always saves the current edit AND advances.
-  const commitFocusedAndGo = (i) => {
-    const el = document.activeElement
-    if (el instanceof HTMLElement) el.blur()   // triggers the field's onBlur commit
-    go(i)
-  }
-  const navHandlers = (i, enabled = true) => ({
-    onPointerDown: (e) => { if (!enabled) return; e.preventDefault(); commitFocusedAndGo(i) },
-    onKeyDown: (e) => {
-      if (enabled && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); commitFocusedAndGo(i) }
-    },
-  })
-
   return (
     <div className="flex flex-col gap-3">
       <QuestionRow
@@ -50,7 +41,7 @@ export default function ScoreBreakdown({ questionGrades, rubricMap = {}, onOverr
       {/* Navigator */}
       <div className="flex items-center justify-between gap-3 bg-white border border-gray-200 rounded-xl px-3 py-2">
         <button
-          {...navHandlers(safeIndex - 1, safeIndex > 0)}
+          onClick={() => go(safeIndex - 1)}
           disabled={safeIndex === 0}
           className="text-sm px-3 py-1.5 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
         >
@@ -62,7 +53,7 @@ export default function ScoreBreakdown({ questionGrades, rubricMap = {}, onOverr
           <span className="truncate">{label}</span>
         </div>
         <button
-          {...navHandlers(safeIndex + 1, safeIndex < count - 1)}
+          onClick={() => go(safeIndex + 1)}
           disabled={safeIndex === count - 1}
           className="text-sm px-3 py-1.5 rounded-lg border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
         >
@@ -70,20 +61,25 @@ export default function ScoreBreakdown({ questionGrades, rubricMap = {}, onOverr
         </button>
       </div>
 
-      {/* Jump strip - flagged questions tinted red, current highlighted */}
+      {/* Jump strip - low-OCR-confidence questions tinted red (persistent), current
+          highlighted. We deliberately use confidence rather than `flagged` so the hint
+          stays after the TA edits the score; `flagged` flips off on override. */}
       <div className="flex flex-wrap gap-1.5">
         {questionGrades.map((g, i) => {
           const isCurrent = i === safeIndex
+          const lowConf = g.confidence != null && g.confidence < LOW_CONFIDENCE_THRESHOLD
           const cls = isCurrent
             ? 'bg-blue-600 text-white border-blue-600'
-            : g.flagged
+            : lowConf
               ? 'bg-red-50 text-red-700 border-red-300 hover:border-red-400'
               : 'bg-white text-gray-500 border-gray-200 hover:border-blue-400'
+          const label = g.problem_label || g.question_key
+          const conf = g.confidence != null ? ` - OCR confidence ${Math.round(g.confidence * 100)}%` : ''
           return (
             <button
               key={g.id}
-              {...navHandlers(i)}
-              title={(g.problem_label || g.question_key) + (g.flagged ? ' - needs review' : '')}
+              onClick={() => go(i)}
+              title={label + conf}
               className={`w-7 h-7 text-xs font-medium rounded-md border transition-colors ${cls}`}
             >
               {i + 1}
@@ -140,7 +136,7 @@ function QuestionRow({ grade, rubricItem, onOverride, onFeedback }) {
         </p>
       )}
 
-      {/* Score input + TA feedback - both directly editable, no confirmation */}
+      {/* Score input + TA feedback - both auto-save (debounced) */}
       <div className="mt-3 pt-3 border-t border-gray-200 flex flex-col gap-2">
         {onOverride && (
           <ScoreInput
@@ -202,23 +198,129 @@ function formatAnswerLines(text) {
   return lines
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Auto-save helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
 /**
- * Direct-overwrite score input. Saves on blur or Enter. No confirmation -
- * routine corrections shouldn't have friction.
+ * Debounce a function. Calling `debounced(...args)` resets an 800 ms timer; it fires
+ * once the user pauses. `flush()` fires any pending call immediately (used on blur and
+ * on component unmount so a quick edit before navigating away still persists). `cancel()`
+ * drops the pending call.
+ */
+function useDebouncedCallback(fn, delay) {
+  const timerRef = useRef(null)
+  const fnRef = useRef(fn)
+  const pendingArgsRef = useRef(null)
+
+  useEffect(() => { fnRef.current = fn }, [fn])
+
+  const cancel = useCallback(() => {
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = null
+    pendingArgsRef.current = null
+  }, [])
+
+  const flush = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+      const args = pendingArgsRef.current
+      pendingArgsRef.current = null
+      if (args) fnRef.current(...args)
+    }
+  }, [])
+
+  const debounced = useCallback((...args) => {
+    if (timerRef.current) clearTimeout(timerRef.current)
+    pendingArgsRef.current = args
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null
+      const finalArgs = pendingArgsRef.current
+      pendingArgsRef.current = null
+      if (finalArgs) fnRef.current(...finalArgs)
+    }, delay)
+  }, [delay])
+
+  // Flush on unmount — navigating to a new question shouldn't drop a pending edit.
+  useEffect(() => () => flush(), [flush])
+
+  return { debounced, flush, cancel }
+}
+
+function StatusBadge({ status }) {
+  // Stable-width slot so the label never shifts as the status changes.
+  let inner = null
+  if (status === 'saving') inner = <span className="text-gray-400">Saving…</span>
+  else if (status === 'saved') inner = <span className="text-green-600">Saved ✓</span>
+  else if (status === 'error') inner = <span className="text-red-600">Save failed</span>
+  return <span className="text-xs min-w-[5.5rem] text-right">{inner}</span>
+}
+
+/**
+ * Direct-overwrite score input. Debounced auto-save: as you type, ~800 ms after you
+ * stop, the value persists. Enter / blur / unmount / beforeunload also flush a pending
+ * save, so navigating to the next question or closing the tab can't lose an edit.
  */
 function ScoreInput({ current, max, onSave }) {
   const [value, setValue] = useState(current)
+  const [status, setStatus] = useState('idle')   // 'idle' | 'saving' | 'saved' | 'error'
+  const lastSavedRef = useRef(current)
+  const fadeTimerRef = useRef(null)
 
-  // Keep local state in sync if the prop changes (e.g. after a server-side update)
-  useEffect(() => { setValue(current) }, [current])
+  // Keep value/lastSaved in sync with the source. Do NOT reset status here — the
+  // optimistic update from our own save propagates back via `current`, and resetting
+  // status mid-save would kill the Saving/Saved indicator. `performSave` owns status.
+  useEffect(() => {
+    setValue(current)
+    lastSavedRef.current = current
+  }, [current])
 
-  const commit = () => {
+  const performSave = useCallback(async (val) => {
+    setStatus('saving')
+    const ok = await onSave(val)
+    if (ok) {
+      lastSavedRef.current = val
+      setStatus('saved')
+      if (fadeTimerRef.current) clearTimeout(fadeTimerRef.current)
+      fadeTimerRef.current = setTimeout(
+        () => setStatus((s) => (s === 'saved' ? 'idle' : s)),
+        SAVED_FADE_MS,
+      )
+    } else {
+      setStatus('error')
+    }
+  }, [onSave])
+
+  const { debounced, flush, cancel } = useDebouncedCallback(performSave, SAVE_DEBOUNCE_MS)
+
+  // Flush a pending save when the tab is being closed.
+  useEffect(() => {
+    const h = () => flush()
+    window.addEventListener('beforeunload', h)
+    return () => window.removeEventListener('beforeunload', h)
+  }, [flush])
+
+  const handleChange = (e) => {
+    const raw = e.target.value
+    setValue(raw)
+    const val = parseFloat(raw)
+    if (isNaN(val) || val < 0 || val > max) return    // wait for a valid value
+    if (val === lastSavedRef.current) { cancel(); return }
+    debounced(val)
+  }
+
+  const handleBlur = () => {
     const val = parseFloat(value)
     if (isNaN(val) || val < 0 || val > max) {
-      setValue(current)   // reset to last good value
+      cancel()
+      setValue(lastSavedRef.current)  // revert to last saved good value
       return
     }
-    if (val !== current) onSave(val)
+    if (val !== lastSavedRef.current) {
+      cancel()
+      performSave(val)   // immediate, don't wait out the rest of the debounce
+    }
   }
 
   return (
@@ -230,37 +332,81 @@ function ScoreInput({ current, max, onSave }) {
         min={0}
         max={max}
         value={value}
-        onChange={(e) => setValue(e.target.value)}
-        onBlur={commit}
+        onChange={handleChange}
+        onBlur={handleBlur}
         onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
         className="w-20 border border-gray-300 rounded px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
       />
       <span className="text-xs text-gray-400">/ {max}</span>
+      <StatusBadge status={status} />
     </div>
   )
 }
 
 /**
- * Per-question TA feedback textarea. Saves on blur (or Cmd/Ctrl+Enter).
- * Auto-grows up to 4 lines.
+ * Per-question TA feedback textarea. Same auto-save model as ScoreInput. Cmd/Ctrl+Enter
+ * blurs and flushes; auto-grows up to a few lines.
  */
 function FeedbackInput({ current, onSave }) {
   const [value, setValue] = useState(current)
+  const [status, setStatus] = useState('idle')
+  const lastSavedRef = useRef(current)
+  const fadeTimerRef = useRef(null)
 
-  useEffect(() => { setValue(current) }, [current])
+  useEffect(() => {
+    setValue(current)
+    lastSavedRef.current = current
+  }, [current])
 
-  const commit = () => {
-    if (value !== current) onSave(value)
+  const performSave = useCallback(async (val) => {
+    setStatus('saving')
+    const ok = await onSave(val)
+    if (ok) {
+      lastSavedRef.current = val
+      setStatus('saved')
+      if (fadeTimerRef.current) clearTimeout(fadeTimerRef.current)
+      fadeTimerRef.current = setTimeout(
+        () => setStatus((s) => (s === 'saved' ? 'idle' : s)),
+        SAVED_FADE_MS,
+      )
+    } else {
+      setStatus('error')
+    }
+  }, [onSave])
+
+  const { debounced, flush, cancel } = useDebouncedCallback(performSave, SAVE_DEBOUNCE_MS)
+
+  useEffect(() => {
+    const h = () => flush()
+    window.addEventListener('beforeunload', h)
+    return () => window.removeEventListener('beforeunload', h)
+  }, [flush])
+
+  const handleChange = (e) => {
+    const v = e.target.value
+    setValue(v)
+    if (v === lastSavedRef.current) { cancel(); return }
+    debounced(v)
+  }
+
+  const handleBlur = () => {
+    if (value !== lastSavedRef.current) {
+      cancel()
+      performSave(value)
+    }
   }
 
   return (
     <div className="flex flex-col gap-1">
-      <label className="text-xs text-gray-500">Your feedback (optional)</label>
+      <div className="flex items-center justify-between">
+        <label className="text-xs text-gray-500">Your feedback (optional)</label>
+        <StatusBadge status={status} />
+      </div>
       <textarea
         rows={2}
         value={value}
-        onChange={(e) => setValue(e.target.value)}
-        onBlur={commit}
+        onChange={handleChange}
+        onBlur={handleBlur}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
             e.currentTarget.blur()
