@@ -29,6 +29,14 @@ backups/
 # Uploads & generated files
 uploads/
 solution_sets/
+problem_sets/
+data/
+
+# Eval harness: student papers, model traces, and rubrics/reports
+# (rubrics contain solution answers; reports contain student results)
+eval_inputs/
+traces/
+evals/
 
 # Node / Frontend
 node_modules/
