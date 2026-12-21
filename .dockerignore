@@ -1,0 +1,38 @@
+# Keep build context small and secrets/local state out of the images.
+.git/
+.venv/
+**/__pycache__/
+*.py[cod]
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local data — mounted as volumes at runtime, never baked in.
+data/
+uploads/
+solution_sets/
+backups/
+*.db
+*.sqlite*
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Secrets — provided to the container via env_file at runtime.
+.env
+.env.*
+
+# Docs / misc
+*.md
+gifs/
+.DS_Store
+
+# Eval data and course files: student papers, real-name key, traces, rubrics.
+# The images only copy backend/ and frontend/, so this keeps them out of the
+# build context too.
+eval_inputs/
+evals/
+traces/
+problem_sets/
+design/

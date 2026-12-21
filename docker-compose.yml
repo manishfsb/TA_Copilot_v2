@@ -1,0 +1,29 @@
+# One-command setup for another TA: `docker compose up --build`
+# The only host prerequisite is Docker. Python, Node, and all packages
+# live inside the images.
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    # Supplies ANTHROPIC_API_KEY (and any model overrides) from the host .env.
+    # The file is read at runtime and never baked into the image.
+    env_file: .env
+    environment:
+      # Point SQLite at the mounted data volume so the db survives restarts.
+      - DATABASE_URL=sqlite+aiosqlite:////app/data/autograder.db
+    volumes:
+      - ./data:/app/data                       # SQLite database
+      - ./uploads:/app/uploads                 # student submissions
+      - ./solution_sets:/app/solution_sets     # TA solution sets
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend

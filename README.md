@@ -125,7 +125,7 @@ Use this when Docker isn't an option — e.g. a managed/work laptop where virtua
 | Dependency | How to get it |
 |---|---|
 | **Python 3.10+** | [python.org](https://www.python.org/downloads/) — choose "Install for me only" and check **Add python.exe to PATH** |
-| **Node 18+** | [nodejs.org](https://nodejs.org/) |
+| **Node 20.16+** (22 recommended) | [nodejs.org](https://nodejs.org/) |
 | **Poppler** (required — PDF rendering) | **macOS:** `brew install poppler` · **Linux:** `sudo apt install poppler-utils` · **Windows:** download the latest release zip from [poppler-windows](https://github.com/oschwartz10612/poppler-windows/releases), extract it (e.g. `C:\Users\<you>\poppler`), then add the `...\Library\bin` folder to your **user** PATH (Settings → "Edit environment variables for your account" — no admin needed) |
 | LibreOffice (optional) | Only improves `.docx` solution-set parsing; without it `.docx` falls back to text extraction and PDFs are unaffected |
 

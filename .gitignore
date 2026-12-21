@@ -64,3 +64,9 @@ logs/
 CLAUDE.md
 FINDINGS.md
 LEARNINGS.md
+AGENTS.md
+feedback_loop.md
+scripts/eval_reference_brief.md
+
+# Design mockups and screenshots
+design/
