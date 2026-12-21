@@ -5,6 +5,8 @@ from sqlalchemy import select, delete
 from sqlalchemy.orm import selectinload
 from backend.models.database import get_db, Submission, Assignment, QuestionGrade, ScoreChange
 from backend.models.schemas import SubmissionOut, ScoreChangeOut
+from backend.services.grader import SCORE_LEVELS
+from backend.services.scoring import apply_grade
 
 router = APIRouter(prefix="/grades", tags=["grades"])
 
@@ -127,6 +129,10 @@ async def override_score(
     qg = result.scalar_one_or_none()
     if not qg:
         raise HTTPException(status_code=404, detail="Question grade not found")
+    allowed = [(qg.max_score or 100) * level / 100 for level in SCORE_LEVELS]
+    if not any(abs(new_score - a) < 1e-6 for a in allowed):
+        raise HTTPException(status_code=400,
+                            detail=f"Score must be one of the rubric levels: {sorted(allowed)}")
 
     old_score = qg.score
     qg.score = new_score
@@ -151,7 +157,7 @@ async def override_score(
         .where(Submission.id == submission_id)
     )
     submission = sub_result.scalar_one()
-    submission.total_score = sum(q.score or 0 for q in submission.question_grades)
+    apply_grade(submission)
     submission.flagged = any(q.flagged for q in submission.question_grades)
     if not submission.flagged:
         submission.status = "done"
@@ -159,6 +165,26 @@ async def override_score(
 
     await db.commit()
     return {"detail": "Score updated", "new_total": submission.total_score}
+
+
+@router.patch("/submission/{submission_id}/late")
+async def set_late(submission_id: int, late: bool, db: AsyncSession = Depends(get_db)):
+    """Mark a submission late or on time and recompute its grade (T = 10 when late)."""
+    result = await db.execute(
+        select(Submission)
+        .options(selectinload(Submission.question_grades))
+        .where(Submission.id == submission_id)
+    )
+    submission = result.scalar_one_or_none()
+    if not submission:
+        raise HTTPException(status_code=404, detail="Submission not found")
+    if submission.finalized:
+        raise HTTPException(status_code=400, detail="Submission is finalized - unfinalize first")
+    submission.late = late
+    if submission.question_grades:
+        apply_grade(submission)
+    await db.commit()
+    return {"detail": "Late status updated", "late": late, "new_total": submission.total_score}
 
 
 @router.patch("/submission/{submission_id}/feedback")
@@ -241,6 +267,8 @@ async def regrade_submission(
     submission.status = "pending"
     submission.total_score = None
     submission.max_score = None
+    submission.credit_average = None
+    submission.late_deduction = 0.0
     submission.confidence = None
     submission.flagged = False
     submission.flag_reason = None

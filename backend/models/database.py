@@ -1,9 +1,12 @@
+import os
 from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, Text, ForeignKey, JSON
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase, relationship
 from datetime import datetime
 
-DATABASE_URL = "sqlite+aiosqlite:///./autograder.db"
+# Overridable so Docker can point SQLite at a mounted volume; default is unchanged
+# for the local (non-Docker) workflow.
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./autograder.db")
 
 engine = create_async_engine(DATABASE_URL, echo=False)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -32,8 +35,13 @@ class Submission(Base):
     student_id = Column(String, nullable=True, index=True)  # TA's stable ID for cross-referencing
     file_path = Column(String, nullable=False)
     status = Column(String, default="pending")   # pending | grading | done | flagged
+    # Final grade on the instructor's rubric: credit_average - P - T, out of max_score (100)
     total_score = Column(Float, nullable=True)
     max_score = Column(Float, nullable=True)
+    credit_average = Column(Float, nullable=True)                  # C: average of problem scores
+    professionalism_deduction = Column(Float, default=0.0)        # P: 0 for now (see TODO.md)
+    late = Column(Boolean, default=False)
+    late_deduction = Column(Float, default=0.0)                    # T: flat 10 when late
     confidence = Column(Float, nullable=True)
     flagged = Column(Boolean, default=False)
     flag_reason = Column(Text, nullable=True)
@@ -86,9 +94,28 @@ class ScoreChange(Base):
     submission = relationship("Submission", back_populates="score_changes")
 
 
+from sqlalchemy import text
+
+# Columns added after the first release. create_all() only creates missing tables,
+# so existing databases get these via ALTER TABLE on startup.
+_ADDED_COLUMNS = {
+    "submissions": {
+        "credit_average": "FLOAT",
+        "professionalism_deduction": "FLOAT DEFAULT 0",
+        "late": "BOOLEAN DEFAULT 0",
+        "late_deduction": "FLOAT DEFAULT 0",
+    },
+}
+
+
 async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        for table, columns in _ADDED_COLUMNS.items():
+            existing = {row[1] for row in (await conn.execute(text(f"PRAGMA table_info({table})")))}
+            for name, ddl in columns.items():
+                if name not in existing:
+                    await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
 
 async def get_db() -> AsyncSession:
     async with SessionLocal() as session:

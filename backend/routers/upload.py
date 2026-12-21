@@ -12,6 +12,8 @@ from backend.models.schemas import SubmissionOut
 from backend.services.preprocessor import prepare_submission
 from backend.services.ocr import extract_text_from_pages
 from backend.services.grader import grade_submission
+from backend.services.scoring import apply_grade, is_late_filename, problem_scores
+from backend.services.tracing import record, trace_context
 
 router = APIRouter(prefix="/upload", tags=["upload"])
 
@@ -30,6 +32,7 @@ async def upload_submission(
     assignment_id: int,
     student_name: str = Form(...),
     student_id: str = Form(""),
+    late: bool | None = Form(None),
     file: UploadFile = File(...),
     background_tasks: BackgroundTasks = BackgroundTasks(),
     db: AsyncSession = Depends(get_db)
@@ -59,6 +62,8 @@ async def upload_submission(
         student_name=student_name,
         student_id=student_id.strip() or None,
         file_path=save_path,
+        # Explicit form value wins; otherwise detect Canvas's late marker in the file name
+        late=late if late is not None else is_late_filename(file.filename),
         status="pending"
     )
     db.add(submission)
@@ -79,7 +84,8 @@ async def _run_grading(submission_id: int, rubric: list[dict]):
     """Grading runs strictly one-at-a-time. If multiple uploads arrive at once,
     they queue here on the semaphore in FIFO order."""
     async with _GRADING_SEMAPHORE:
-        await _run_grading_inner(submission_id, rubric)
+        with trace_context(submission_id=submission_id):
+            await _run_grading_inner(submission_id, rubric)
 
 
 async def _run_grading_inner(submission_id: int, rubric: list[dict]):
@@ -97,92 +103,105 @@ async def _run_grading_inner(submission_id: int, rubric: list[dict]):
         submission.status = "grading"
         await db.commit()
 
-        try:
-            expected_keys = [item["question_key"] for item in rubric if item.get("gradeable", True)]
-            page_bytes = prepare_submission(submission.file_path)
-            ocr_results = await extract_text_from_pages(page_bytes, expected_keys=expected_keys)
+        with trace_context(assignment_id=submission.assignment_id,
+                           student_name=submission.student_name):
+            await _grade_and_store(db, submission, submission_id, rubric)
 
-            if not ocr_results:
-                submission.status = "flagged"
-                submission.flagged = True
-                submission.flag_reason = "OCR returned no text - file may be unreadable or blank"
-                await db.commit()
-                return
 
-            # Update DB before each question is graded - surfaces in the Results loader
-            async def on_question_start(q_key: str, label: str):
-                submission.current_question_key = q_key
-                submission.current_question_label = label
-                await db.commit()
+async def _grade_and_store(db, submission, submission_id: int, rubric: list[dict]):
+    record("submission_start", file_path=submission.file_path, late=submission.late,
+           rubric_keys=[item["question_key"] for item in rubric])
+    try:
+        expected_keys = [item["question_key"] for item in rubric if item.get("gradeable", True)]
+        page_bytes = prepare_submission(submission.file_path)
+        record("preprocess", pages=len(page_bytes))
+        ocr_results = await extract_text_from_pages(page_bytes, expected_keys=expected_keys)
 
-            graded = await grade_submission(ocr_results, rubric, on_question_start=on_question_start)
-            # Clear progress field once done
-            submission.current_question_key = None
-            submission.current_question_label = None
-
-            total = 0.0
-            max_total = 0.0
-            min_confidence = 1.0
-
-            for g in graded:
-                qg = QuestionGrade(
-                    submission_id=submission_id,
-                    question_key=g.question_key,
-                    problem_label=g.problem_label,
-                    sub_part=g.sub_part,
-                    extracted_text=g.extracted_text,
-                    score=g.score,
-                    max_score=g.max_score,
-                    explanation=g.explanation,
-                    confidence=g.confidence,
-                    flagged=g.flagged,
-                    manually_graded=g.manually_graded
-                )
-                db.add(qg)
-                # Log initial grade for audit trail
-                db.add(ScoreChange(
-                    submission_id=submission_id,
-                    question_key=g.question_key,
-                    old_score=None,
-                    new_score=g.score,
-                    source="auto"
-                ))
-                total += g.score
-                max_total += g.max_score
-                if g.confidence is not None:
-                    min_confidence = min(min_confidence, g.confidence)
-
-            any_flagged = any(g.flagged for g in graded)
-            avg_confidence = (
-                sum(g.confidence for g in graded if g.confidence is not None) / len(graded)
-                if graded else 1.0
-            )
-
-            # Presentation flag: paper-wide low confidence signals disorganized/hard-to-read submission
-            # The TA may want to apply a presentation penalty (e.g. -5 pts) independently of content scores
-            PRESENTATION_THRESHOLD = 0.60
-            presentation_warning = avg_confidence < PRESENTATION_THRESHOLD
-
-            flag_reasons = []
-            if any_flagged:
-                flag_reasons.append("One or more answers need manual review (low OCR confidence or diagram answer)")
-            if presentation_warning:
-                flag_reasons.append(
-                    f"Paper-wide OCR confidence is low ({round(avg_confidence * 100)}%) - "
-                    "paper may be disorganized or hard to read. Consider a presentation penalty."
-                )
-
-            submission.total_score = round(total, 2)
-            submission.max_score = round(max_total, 2)
-            submission.confidence = round(avg_confidence, 3)
-            submission.flagged = any_flagged or presentation_warning
-            submission.flag_reason = " | ".join(flag_reasons) if flag_reasons else None
-            submission.status = "flagged" if (any_flagged or presentation_warning) else "done"
-            submission.graded_at = datetime.utcnow()
-            await db.commit()
-
-        except Exception as e:
+        if not ocr_results:
             submission.status = "flagged"
             submission.flagged = True
-            submission.flag_reason = f"Grading error: {str(e)}"
+            submission.flag_reason = "OCR returned no text - file may be unreadable or blank"
+            record("submission_done", status="flagged", flag_reason=submission.flag_reason)
             await db.commit()
+            return
+
+        # Update DB before each question is graded - surfaces in the Results loader
+        async def on_question_start(q_key: str, label: str):
+            submission.current_question_key = q_key
+            submission.current_question_label = label
+            await db.commit()
+
+        graded = await grade_submission(ocr_results, rubric, on_question_start=on_question_start)
+        # Clear progress field once done
+        submission.current_question_key = None
+        submission.current_question_label = None
+
+
+        for g in graded:
+            qg = QuestionGrade(
+                submission_id=submission_id,
+                question_key=g.question_key,
+                problem_label=g.problem_label,
+                sub_part=g.sub_part,
+                extracted_text=g.extracted_text,
+                score=g.score,
+                max_score=g.max_score,
+                explanation=g.explanation,
+                confidence=g.confidence,
+                flagged=g.flagged,
+                manually_graded=g.manually_graded
+            )
+            db.add(qg)
+            # Log initial grade for audit trail
+            db.add(ScoreChange(
+                submission_id=submission_id,
+                question_key=g.question_key,
+                old_score=None,
+                new_score=g.score,
+                source="auto"
+            ))
+
+        any_flagged = any(g.flagged for g in graded)
+        rated = [g.confidence for g in graded if g.confidence is not None]
+        avg_confidence = sum(rated) / len(rated) if rated else 1.0
+
+        # Presentation flag: paper-wide low OCR confidence may mean a hard-to-read paper.
+        # It does not set the professionalism deduction (P = 0 for now, see TODO.md):
+        # confidence is measured on our processed copy, not the student's original scan.
+        PRESENTATION_THRESHOLD = 0.60
+        presentation_warning = avg_confidence < PRESENTATION_THRESHOLD
+
+        flag_reasons = []
+        if any_flagged:
+            flag_reasons.append("One or more answers need manual review (low OCR confidence or diagram answer)")
+        if presentation_warning:
+            flag_reasons.append(
+                f"Paper-wide OCR confidence is low ({round(avg_confidence * 100)}%) - "
+                "paper may be disorganized or hard to read. Check it; no professionalism deduction is applied."
+            )
+
+        apply_grade(submission, graded)
+        submission.confidence = round(avg_confidence, 3)
+        submission.flagged = any_flagged or presentation_warning
+        submission.flag_reason = " | ".join(flag_reasons) if flag_reasons else None
+        submission.status = "flagged" if (any_flagged or presentation_warning) else "done"
+        submission.graded_at = datetime.utcnow()
+        record("submission_done",
+               part_levels={g.question_key: (100 * g.score / g.max_score if g.max_score else None)
+                            for g in graded},
+               problem_scores=dict(problem_scores(graded)),
+               credit_average=submission.credit_average,
+               professionalism_deduction=submission.professionalism_deduction,
+               late=submission.late, late_deduction=submission.late_deduction,
+               grade=submission.total_score,
+               avg_confidence=avg_confidence, presentation_warning=presentation_warning,
+               flagged_parts=[g.question_key for g in graded if g.flagged],
+               status=submission.status, flag_reason=submission.flag_reason)
+        await db.commit()
+
+    except Exception as e:
+        record("submission_done", status="flagged", error=f"{type(e).__name__}: {e}")
+        submission.status = "flagged"
+        submission.flagged = True
+        submission.flag_reason = f"Grading error: {str(e)}"
+        await db.commit()

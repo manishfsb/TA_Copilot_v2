@@ -25,8 +25,12 @@ class SubmissionOut(BaseModel):
     student_name: str
     student_id: Optional[str] = None
     status: str
-    total_score: Optional[float]
+    total_score: Optional[float]          # final grade: credit_average - P - T
     max_score: Optional[float]
+    credit_average: Optional[float] = None
+    professionalism_deduction: Optional[float] = 0.0
+    late: Optional[bool] = False
+    late_deduction: Optional[float] = 0.0
     confidence: Optional[float]
     flagged: bool
     flag_reason: Optional[str]
@@ -71,7 +75,7 @@ class GradingResult(BaseModel):
     score: float
     max_score: float
     explanation: str
-    confidence: float
+    confidence: Optional[float]   # None when OCR found no answer to rate
     flagged: bool
     manually_graded: bool = False
 
@@ -83,5 +87,8 @@ class RubricItem(BaseModel):
     correct_answer: str
     answer_type: str                   # numerical | explanation | table | set | diagram | mixed
     gradeable: bool = True             # False for diagram-only answers
-    key_values: list[float] = []       # extracted numerical answers for fast comparison
+    # Numbers for the free numeric checks. Older rubrics have key_values instead,
+    # which the grader reads as final_values.
+    final_values: list[float | str] = []         # final answer(s) only
+    intermediate_values: list[float | str] = []  # key steps, not inputs from the problem
     max_score: float = 0.0            # TA assigns this in the UI

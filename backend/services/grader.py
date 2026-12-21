@@ -1,119 +1,112 @@
 import json
 import anthropic
 from backend.config import settings
+from backend.services.llm import response_text
 from backend.models.schemas import GradingResult
-from backend.services.math_equiv import are_mathematically_equivalent
+from backend.services.math_equiv import check_final_values, find_values_in_work
+from backend.services.tracing import prompt_hash, record, trace_context, traced_create
 
 client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
 
 # ---------------------------------------------------------------------------
-# Few-shot calibration examples drawn from actual graded CAEE 361 HW1 papers.
-# These teach the model the TA's grading philosophy and the 75% partial credit
-# convention used in this course.
+# Instructor's homework grading rubric. Each part gets exactly one of five
+# levels; problem scores, the credit average and the P/T deductions are
+# computed in backend/services/scoring.py, not by the model.
 # ---------------------------------------------------------------------------
-FEW_SHOT_EXAMPLES = """
-Below are REAL grading examples from this course. Use them to calibrate your scores.
+SCORE_LEVELS = [100, 75, 50, 25, 0]
 
---- EXAMPLE 1: Numerical answer, minor rounding difference → FULL CREDIT ---
-Question: Problem 1 (sample std dev)
-Correct answer: s = √50.25 = 7.09
-Student wrote: "s = √s² = √50.25 = 7.089"
-Score awarded: 100% (full credit)
-Reason: 7.089 rounds to 7.09. Rounding differences within ±0.01 always get full credit.
+GRADING_SYSTEM_PROMPT = """You are grading one part of a student's handwritten statistics homework.
 
---- EXAMPLE 2: Explanation answer, imprecise phrasing but correct concept → FULL CREDIT ---
-Question: Problem 2 (Var.P vs Var.S)
-Correct answer: Var.P divides by n (population, smaller estimate). Var.S divides by n-1 (sample, larger estimate).
-Student wrote: "The .S versions gave the same results found for Question #1. The .P versions are larger since they account for a whole population, which would have greater variation than that of a sample."
-Score awarded: 100% (full credit)
-Reason: Student demonstrated understanding of the population vs. sample distinction and why the functions differ. For explanation questions, award full credit if the core statistical concept is present, even if the phrasing is imprecise or the direction is stated unclearly.
+You will receive the solution for ONE question part and the text extracted from the student's paper for that part.
 
---- EXAMPLE 3: Set/table answer, one of two required items wrong → 75% CREDIT ---
-Question: Ang and Tang 2.1 (a) - sample space of travel time from A to C
-Correct answer: T(A→C) = {8, 9, 10, 11, 12, 13, 14}
-Student wrote: listed {6,7,9,10,11} for A→B (correct) but listed only the B→C segment times {2,3} instead of the total A→C travel times
-Score awarded: 75%
-Reason: One of two required sample spaces was incorrect. The standard partial credit deduction in this course is 25% per significant error within a sub-part.
+Give exactly one of these five scores (the instructor's rubric):
+- 100: The final answer is correct, and the method is correct and well documented.
+- 75: The final answer is wrong, but the method is basically correct and well documented.
+- 50: The method is not shown (even if the final answer is correct), or the work has substantial errors.
+- 25: The method is entirely wrong, but some small effort was made.
+- 0: No work is shown.
 
---- EXAMPLE 4: Diagram answer, one element drawn incorrectly → 75% CREDIT ---
-Question: Ang and Tang 2.3 (b) - shade events E1, E2, E3 on sample space plot
-Correct answer: E1=(V>35kph), E2=(15<V≤45kph), E3=(θ≤30°) all correctly shaded
-Student drew: E1 and E2 correctly, but E3 region was drawn in the wrong area
-Score awarded: 75%
-Reason: Two of three events correct. Same 25% per significant error convention.
+How to apply the levels:
+- The method is "documented" when the student writes the formula or setup and the key steps that lead to the answer. A correct final answer on its own is 50, not 100.
+- Treat answers that differ only by rounding or by equivalent notation as correct.
+- When the assignment lets students calculate in Excel, a written description of the reasoning and the equations used counts as documented method, even if the arithmetic itself is not shown.
+- For explanation questions, the reasoning is the method: judge whether it is correct and clearly stated.
+- For drawings (plots, histograms, sketches), the drawing is the final answer. Any table or calculation behind it is the method.
+- If the extracted text says "(blank)" or contains nothing relevant to this part, the score is 0.
 
---- EXAMPLE 5: Histogram with frequency table → FULL CREDIT ---
-Question: Problem 4 (a) - construct histogram with 4 bins
-Correct answer: 0-8: 1/9=0.11, 9-16: 4/9=0.44, 17-24: 3/9=0.33, 25-32: 1/9=0.11
-Student answer: Frequency table with all correct bin boundaries and fractions, plus a matching hand-drawn histogram
-Score awarded: 100%
-Reason: Correct bin boundaries and frequency fractions in the table. The hand-drawn bar chart matched the table. Grade from the table; the visual is a secondary check.
-
---- EXAMPLE 6: Histogram with wrong y-axis label but correct shape and bins → FULL CREDIT ---
-Question: Problem 4 (a) and (b) - construct histograms
-Correct answer: y-axis should show fraction of observations (e.g. 0.11, 0.44, 0.33, 0.11)
-Student answer: y-axis labeled "occurrences" showing raw counts (1, 4, 3, 1) instead of fractions - bin boundaries and bar heights otherwise correct
-Score awarded: 100%
-Reason: The bin boundaries and relative bar heights were correct. Labeling the y-axis as counts vs. fractions is a minor presentation issue, not a conceptual error. Full credit.
-
---- EXAMPLE 7: Sample space given as range instead of enumerated set → 75% CREDIT ---
-Question: Ang and Tang 2.1 (c) - sample space of T (travel time) and C (cost) from A to C as pairs
-Correct answer: {(8,1500), (9,1500), (10,1500), (11,850), (12,850), (13,850), (14,850)}
-Student wrote: "Sample space of T is 8h ≤ T ≤ 14h; Sample space of C is $850 ≤ C ≤ $1500"
-Score awarded: 75%
-Reason: Student identified the correct ranges but failed to enumerate the joint sample space as specific ordered pairs. The form of the answer was wrong - a continuous range instead of a discrete set. 25% deduction.
-
-PARTIAL CREDIT CONVENTION FOR THIS COURSE:
-- 1 significant error in a multi-element answer → 75%
-- 2+ significant errors → 50% or below depending on severity
-- Minor rounding (within ±0.01) or notation differences → never deduct
-- Minor axis label errors (e.g. "occurrences" vs "fraction") → never deduct if values/shape are correct
-- Missing intermediate steps but correct final answer → full credit
-- Correct method, wrong arithmetic → typically 75%
-- Wrong form of answer (e.g. range instead of enumerated set) → 75%
-"""
-
-GRADING_SYSTEM_PROMPT = f"""You are a statistics TA grading a student's handwritten assignment for CAEE 361 (Statistical Analysis of Engineering Systems).
-
-You will receive the correct answer/rubric for ONE question and the student's extracted answer.
-
-Core rules:
-- Mathematical expressions are equivalent regardless of order: a+b = b+a, x_bar = mean = average.
-- Accept equivalent notation: x̄, x_bar, sample mean, "the mean" are all the same thing.
-- Rounding within ±0.01 of the correct answer always gets full credit.
-- For explanation questions: award full credit if the student captures the core statistical concept, even with imprecise wording.
-- For set/table questions: check that key values are present and correct.
-- For diagram questions with an accompanying frequency table: grade primarily from the table.
-- The standard partial credit deduction is 25% per significant error within a sub-part.
-
-{FEW_SHOT_EXAMPLES}
-
-Respond ONLY with valid JSON:
-{{
-  "score": <float between 0 and max_score>,
-  "explanation": "<1-3 sentences a student would understand. Be specific about what was right and what was wrong.>",
-  "confidence": <float 0.0-1.0 reflecting how confident you are given OCR legibility>
-}}"""
+Write the explanation for the student: name the level and say specifically what was right and what was missing or wrong, in 1-3 sentences.
+Set confidence (0.0-1.0) to reflect how sure you are, given how legible and complete the extracted text is."""
 
 
-def _build_grading_prompt(rubric_item: dict, ocr_result: dict) -> str:
+# Structured output: the API constrains the reply to this JSON shape, so the
+# model can't put reasoning text before the verdict (Sonnet 5.5 sometimes did).
+GRADING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "score": {"type": "integer", "enum": SCORE_LEVELS},
+        "explanation": {"type": "string"},
+        "confidence": {"type": "number"},
+    },
+    "required": ["score", "explanation", "confidence"],
+    "additionalProperties": False,
+}
+
+
+def _symbolic_hint(final_answer_matches: bool) -> str:
+    if not final_answer_matches:
+        return ""
+    return ("\nNumeric check: the student's final number matches one of the key values. "
+            "Still judge whether the method is shown and documented.")
+
+
+def _final_values(rubric_item: dict) -> list:
+    """Final answers for the numeric check. Rubrics parsed before the split have
+    only key_values, which may also hold intermediate numbers."""
+    if "final_values" in rubric_item:
+        return rubric_item.get("final_values") or []
+    return rubric_item.get("key_values") or []
+
+
+def work_text(ocr_result: dict) -> str:
+    """The student's work as one string: the LaTeX lines, or the older plain-text field."""
+    if "lines" in ocr_result:
+        return "\n".join(ocr_result["lines"])
+    return ocr_result.get("text", "")
+
+
+def work_latex(ocr_result: dict) -> str:
+    """LaTeX for the numeric check, which reads the final answer from the last line."""
+    if "lines" in ocr_result:
+        return "\n".join(ocr_result["lines"])
+    return ocr_result.get("latex", "")
+
+
+def _student_work_block(ocr_result: dict) -> str:
+    if "lines" in ocr_result:
+        return ("STUDENT'S WORK (transcribed as LaTeX, one line per handwritten line, in order):\n"
+                + (work_text(ocr_result) or "(no text extracted)"))
+    latex = ocr_result.get("latex", "")
+    return (f"STUDENT'S EXTRACTED ANSWER:\n{ocr_result.get('text', '(no text extracted)')}\n"
+            + (f"Equations/LaTeX: {latex}" if latex else ""))
+
+
+def _build_grading_prompt(rubric_item: dict, ocr_result: dict, final_answer_matches: bool = False) -> str:
     sub = f" ({rubric_item.get('sub_part')})" if rubric_item.get("sub_part") else ""
-    key_vals = rubric_item.get("key_values", [])
-    key_val_hint = f"\nKey numerical values expected: {key_vals}" if key_vals else ""
+    finals = _final_values(rubric_item)
+    # Older rubrics keep their original wording, so baseline runs see the same prompt.
+    label = "Expected final answer(s)" if "final_values" in rubric_item else "Key numerical values expected"
+    key_val_hint = f"\n{label}: {finals}" if finals else ""
     answer_type = rubric_item.get("answer_type", "mixed")
 
     return f"""Question: {rubric_item['problem_label']}{sub}
-Max score: {rubric_item['max_score']} pts
 Answer type: {answer_type}{key_val_hint}
 
 CORRECT ANSWER:
 {rubric_item['correct_answer']}
 
-STUDENT'S EXTRACTED ANSWER:
-{ocr_result.get('text', '(no text extracted)')}
-{f"Equations/LaTeX: {ocr_result.get('latex', '')}" if ocr_result.get('latex') else ""}
+{_student_work_block(ocr_result)}{_symbolic_hint(final_answer_matches)}
 
-Grade this answer. Max score is {rubric_item['max_score']} pts."""
+Grade this part with one of the five rubric levels."""
 
 
 def _build_diagram_prompt(rubric_item: dict, ocr_result: dict) -> str:
@@ -121,33 +114,39 @@ def _build_diagram_prompt(rubric_item: dict, ocr_result: dict) -> str:
     We grade based on what was extracted plus the low-confidence flag."""
     sub = f" ({rubric_item.get('sub_part')})" if rubric_item.get("sub_part") else ""
     return f"""Question: {rubric_item['problem_label']}{sub} [DIAGRAM ANSWER]
-Max score: {rubric_item['max_score']} pts
 
 CORRECT ANSWER:
 {rubric_item['correct_answer']}
 
 WHAT THE STUDENT DREW (extracted from diagram):
-{ocr_result.get('text', '(diagram only - no text extracted)')}
+{work_text(ocr_result) or '(diagram only - no text extracted)'}
 
 This is a diagram/sketch question. Grade based on the extracted description of what the student drew.
 If the extraction says "(diagram)" with no detail, set confidence=0.3 to flag for TA review.
-Apply the 25%-per-error partial credit convention. Max score is {rubric_item['max_score']} pts."""
+Grade this part with one of the five rubric levels."""
+
+
+def _to_level(score: float) -> int:
+    """Snap a returned score to the nearest rubric level (safety net)."""
+    return min(SCORE_LEVELS, key=lambda level: abs(level - score))
 
 
 async def grade_question(ocr_result: dict, rubric_item: dict, use_escalation: bool = False) -> GradingResult:
     question_key = rubric_item["question_key"]
-    max_score = float(rubric_item.get("max_score", 0))
+    max_score = float(rubric_item.get("max_score") or 100)
     ocr_confidence = float(ocr_result.get("confidence", 1.0))
     is_diagram = rubric_item.get("answer_type") == "diagram"
     is_gradeable = rubric_item.get("gradeable", True)
 
     # Truly ungradeble (marked manually ungradeble in rubric)
     if not is_gradeable:
+        record("grade_result", level=None, score=0.0, flagged=True,
+               flag_reasons=["rubric item marked not gradeable"])
         return GradingResult(
             question_key=question_key,
             problem_label=rubric_item.get("problem_label", question_key),
             sub_part=rubric_item.get("sub_part"),
-            extracted_text=ocr_result.get("text", ""),
+            extracted_text=work_text(ocr_result),
             score=0.0,
             max_score=max_score,
             explanation="Requires manual grading - enter score above.",
@@ -156,38 +155,57 @@ async def grade_question(ocr_result: dict, rubric_item: dict, use_escalation: bo
             manually_graded=True
         )
 
-    # Fast path: symbolic math equivalence (free, no LLM call needed)
-    extracted_latex = ocr_result.get("latex", "")
-    if extracted_latex and rubric_item.get("answer_type") in ("numerical", "mixed"):
-        correct_answer = rubric_item.get("correct_answer", "")
-        if are_mathematically_equivalent(extracted_latex, correct_answer):
-            return GradingResult(
-                question_key=question_key,
-                problem_label=rubric_item.get("problem_label", question_key),
-                sub_part=rubric_item.get("sub_part"),
-                extracted_text=ocr_result.get("text", ""),
-                score=max_score,
-                max_score=max_score,
-                explanation="Correct - mathematically equivalent to the solution.",
-                confidence=ocr_confidence,
-                flagged=ocr_confidence < settings.confidence_threshold
-            )
+    # The numeric check (free) only tells us the final answer matches. Under the
+    # instructor's rubric a correct answer without documented method is 50, so this
+    # is passed to the grader as a hint instead of awarding full credit directly.
+    final_answer_matches = False
+    extracted_latex = work_latex(ocr_result)
+    final_values = _final_values(rubric_item)
+    values_field = "final_values" if "final_values" in rubric_item else "key_values"
+    if rubric_item.get("answer_type") not in ("numerical", "mixed"):
+        record("numeric_check", skipped="answer_type is " + str(rubric_item.get("answer_type")))
+    elif not final_values:
+        record("numeric_check", skipped=f"rubric item has no {values_field}")
+    elif not extracted_latex:
+        record("numeric_check", skipped="OCR returned no LaTeX",
+               values_field=values_field, final_values=final_values)
+    else:
+        check = check_final_values(extracted_latex, final_values)
+        final_answer_matches = check["matched"]
+        record("numeric_check", student_latex=extracted_latex, values_field=values_field,
+               **check)
+
+    # Intermediate values are traced only, not shown to the grader, until the TA's
+    # grades show whether finding them tracks the 75 vs 50 calls.
+    intermediates = rubric_item.get("intermediate_values") or []
+    if intermediates:
+        work = (work_text(ocr_result) if "lines" in ocr_result
+                else "\n".join(filter(None, [ocr_result.get("text", ""), extracted_latex])))
+        record("intermediate_check", intermediate_values=intermediates,
+               **find_values_in_work(work, intermediates))
 
     # LLM grading - use diagram prompt for diagram-type answers
     # Diagrams always escalate to Sonnet for better spatial reasoning
     if is_diagram:
         model = settings.escalation_model
         prompt = _build_diagram_prompt(rubric_item, ocr_result)
+        stage = "grade_diagram"
     else:
         model = settings.escalation_model if use_escalation else settings.grading_model
-        prompt = _build_grading_prompt(rubric_item, ocr_result)
+        prompt = _build_grading_prompt(rubric_item, ocr_result, final_answer_matches)
+        stage = "grade_escalated" if use_escalation else "grade"
 
-    # Prompt caching: the system prompt (with 7 few-shot examples) is identical for every
-    # grading call. Marking it as cache_control: ephemeral lets the API serve it from cache
-    # on subsequent reads at 10% of normal input cost (5-min TTL, refreshes on each hit).
-    response = client.messages.create(
+    # Prompt caching: the system prompt is identical for every grading call, so mark it
+    # cacheable. It only takes effect above the model's minimum cacheable length.
+    response = traced_create(
+        client, stage,
+        prompt_version=prompt_hash(GRADING_SYSTEM_PROMPT, stage),
         model=model,
-        max_tokens=512,
+        max_tokens=4096,  # room for thinking plus the short JSON verdict
+        output_config={
+            "effort": settings.grading_effort,
+            "format": {"type": "json_schema", "schema": GRADING_SCHEMA},
+        },
         system=[
             {
                 "type": "text",
@@ -198,7 +216,7 @@ async def grade_question(ocr_result: dict, rubric_item: dict, use_escalation: bo
         messages=[{"role": "user", "content": prompt}]
     )
 
-    raw = response.content[0].text.strip()
+    raw = response_text(response).strip()
     if raw.startswith("```"):
         raw = raw.split("```")[1]
         if raw.startswith("json"):
@@ -206,18 +224,27 @@ async def grade_question(ocr_result: dict, rubric_item: dict, use_escalation: bo
 
     try:
         result = json.loads(raw)
-        score = max(0.0, min(float(result["score"]), max_score))
+        level = _to_level(float(result["score"]))
+        score = max_score * level / 100
         grading_conf = float(result.get("confidence", 1.0))
         combined_conf = min(ocr_confidence, grading_conf)
 
         # Diagrams always get flagged for TA spot-check regardless of confidence
         flagged = is_diagram or combined_conf < settings.confidence_threshold
+        record("grade_result", level=level, score=score, max_score=max_score,
+               ocr_confidence=ocr_confidence, grading_confidence=grading_conf,
+               combined_confidence=combined_conf, flagged=flagged,
+               flag_reasons=[r for r, on in (
+                   ("diagram answer", is_diagram),
+                   (f"confidence {combined_conf:.2f} below {settings.confidence_threshold}",
+                    combined_conf < settings.confidence_threshold)) if on],
+               numeric_hint=final_answer_matches, explanation=result["explanation"])
 
         return GradingResult(
             question_key=question_key,
             problem_label=rubric_item.get("problem_label", question_key),
             sub_part=rubric_item.get("sub_part"),
-            extracted_text=ocr_result.get("text", ""),
+            extracted_text=work_text(ocr_result),
             score=score,
             max_score=max_score,
             explanation=result["explanation"],
@@ -225,12 +252,15 @@ async def grade_question(ocr_result: dict, rubric_item: dict, use_escalation: bo
             flagged=flagged,
             manually_graded=is_diagram
         )
-    except (json.JSONDecodeError, KeyError):
+    except (json.JSONDecodeError, KeyError) as e:
+        record("grade_result", level=None, score=0.0, flagged=True,
+               flag_reasons=["grading reply could not be parsed"],
+               parse_error=f"{type(e).__name__}: {e}", raw_reply=raw)
         return GradingResult(
             question_key=question_key,
             problem_label=rubric_item.get("problem_label", question_key),
             sub_part=rubric_item.get("sub_part"),
-            extracted_text=ocr_result.get("text", ""),
+            extracted_text=work_text(ocr_result),
             score=0.0,
             max_score=max_score,
             explanation="Grading failed - manual review required.",
@@ -258,9 +288,16 @@ def _merge_duplicate_ocr(ocr_results: list[dict]) -> list[dict]:
                 "latex": r.get("latex", ""),
                 "confidence": float(r.get("confidence", 1.0)),
             }
+            if "lines" in r:
+                merged[key] = {"question_key": key, "lines": list(r["lines"]),
+                               "confidence": float(r.get("confidence", 1.0))}
         else:
             # Concatenate text and latex, take the lowest confidence
             existing = merged[key]
+            if "lines" in existing:
+                existing["lines"] += r.get("lines") or []
+                existing["confidence"] = min(existing["confidence"], float(r.get("confidence", 1.0)))
+                continue
             existing["text"] = "\n".join(filter(None, [existing["text"], r.get("text", "")])).strip()
             existing["latex"] = " ".join(filter(None, [existing["latex"], r.get("latex", "")])).strip()
             existing["confidence"] = min(existing["confidence"], float(r.get("confidence", 1.0)))
@@ -281,7 +318,12 @@ async def grade_submission(
     graded = []
 
     # Collapse duplicates before grading - never grade the same key twice
+    before = len(ocr_results)
     ocr_results = _merge_duplicate_ocr(ocr_results)
+    rubric_keys = set(rubric_map)
+    record("ocr_merged", merged_duplicates=before - len(ocr_results),
+           keys_not_in_rubric=[str(r["question_key"]) for r in ocr_results
+                               if str(r["question_key"]) not in rubric_keys])
 
     for ocr_result in ocr_results:
         q_key = str(ocr_result.get("question_key", ocr_result.get("question_number", "")))
@@ -291,6 +333,7 @@ async def grade_submission(
         rubric_item = rubric_map[q_key]
         ocr_conf = float(ocr_result.get("confidence", 1.0))
         use_escalation = ocr_conf < settings.confidence_threshold
+        is_diagram = rubric_item.get("answer_type") == "diagram"
 
         if on_question_start:
             sub = rubric_item.get("sub_part")
@@ -299,7 +342,39 @@ async def grade_submission(
                 display = f"{display} ({sub})"
             await on_question_start(q_key, display)
 
-        result = await grade_question(ocr_result, rubric_item, use_escalation)
+        with trace_context(question_key=q_key):
+            record("grade_route", ocr_confidence=ocr_conf,
+                   threshold=settings.confidence_threshold,
+                   gradeable=rubric_item.get("gradeable", True), is_diagram=is_diagram,
+                   escalated=use_escalation or is_diagram,
+                   reason=("diagram answer" if is_diagram
+                           else f"OCR confidence {ocr_conf:.2f} below {settings.confidence_threshold}"
+                           if use_escalation else "OCR confidence at or above threshold"),
+                   ocr_text=ocr_result.get("text", ""), ocr_latex=ocr_result.get("latex", ""),
+                   ocr_lines=ocr_result.get("lines"))
+            result = await grade_question(ocr_result, rubric_item, use_escalation)
         graded.append(result)
+
+    # Every gradeable part counts toward its problem's average. A part the OCR
+    # returned nothing for scores 0 ("no work shown") and is flagged, since the
+    # OCR may have missed work that is on the paper.
+    graded_keys = {g.question_key for g in graded}
+    for item in rubric:
+        if item.get("gradeable", True) and item["question_key"] not in graded_keys:
+            with trace_context(question_key=item["question_key"]):
+                record("grade_result", level=0, score=0.0, flagged=True,
+                       flag_reasons=["no OCR answer for this part"])
+            graded.append(GradingResult(
+                question_key=item["question_key"],
+                problem_label=item.get("problem_label", item["question_key"]),
+                sub_part=item.get("sub_part"),
+                extracted_text="",
+                score=0.0,
+                max_score=float(item.get("max_score") or 100),
+                explanation="No answer was found for this part, so it scores 0 (no work shown). "
+                            "Check the paper in case the work is there but was missed.",
+                confidence=None,
+                flagged=True,
+            ))
 
     return graded
