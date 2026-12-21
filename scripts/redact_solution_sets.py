@@ -9,6 +9,9 @@ the Title/Author properties are cleared, and the result is checked.
 Usage:
   .venv/bin/python scripts/redact_solution_sets.py            # dry run
   .venv/bin/python scripts/redact_solution_sets.py --write    # apply
+  .venv/bin/python scripts/redact_solution_sets.py --dir problem_sets --write
+
+Originals are copied to backups/<dir>_original/ before the first change.
 """
 import argparse
 import re
@@ -21,8 +24,6 @@ import pymupdf
 from dotenv import dotenv_values
 
 ROOT = Path(__file__).resolve().parent.parent
-SOLUTIONS = ROOT / "solution_sets"
-BACKUP = ROOT / "backups" / "solution_sets_original"
 TERM_RE = re.compile(r"\b(Fall|Winter|Spring|Summer)\s+20\d\d\b")
 ROW_TOLERANCE = 3.0  # points; spans this close vertically are one visual line
 
@@ -81,15 +82,21 @@ def verify(path, course_title, expected_page1_words):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true", help="apply changes (default: dry run)")
+    ap.add_argument("--dir", default="solution_sets",
+                    help="folder of HW*.pdf files, relative to the repo root (default: solution_sets)")
     args = ap.parse_args()
+    source = ROOT / args.dir
+    backup_dir = ROOT / "backups" / f"{Path(args.dir).name}_original"
+    if not source.is_dir():
+        sys.exit(f"{source} is not a folder")
 
     course_title = (dotenv_values(ROOT / ".env").get("COURSE_TITLE") or "").strip()
     if not course_title:
         sys.exit("COURSE_TITLE is not set in .env")
 
-    files = sorted(SOLUTIONS.glob("HW*.pdf"), key=lambda p: int(re.sub(r"\D", "", p.stem) or 0))
+    files = sorted(source.glob("HW*.pdf"), key=lambda p: int(re.sub(r"\D", "", p.stem) or 0))
     if args.write:
-        BACKUP.mkdir(parents=True, exist_ok=True)
+        backup_dir.mkdir(parents=True, exist_ok=True)
 
     skipped, failed, done = [], [], []
     for path in files:
@@ -115,7 +122,7 @@ def main():
             return any(center in row["rect"] for row in header)
         expected = [w[4] for w in page.get_text("words") if not in_header(w)]
 
-        backup = BACKUP / path.name
+        backup = backup_dir / path.name
         if not backup.exists():  # never overwrite the first, untouched copy
             shutil.copy2(path, backup)
 
