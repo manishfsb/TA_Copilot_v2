@@ -132,7 +132,7 @@ function QuestionRow({ grade, rubricItem, onOverride, onFeedback }) {
 
       {manually_graded && (
         <p className="text-xs text-red-600 mt-2 bg-red-50 rounded px-2 py-1">
-          Diagram answer - enter the score manually below after reviewing the student's paper.
+          Diagram answer - pick the score below after reviewing the student's paper.
         </p>
       )}
 
@@ -156,14 +156,21 @@ function QuestionRow({ grade, rubricItem, onOverride, onFeedback }) {
   )
 }
 
-function ExpectedAnswer({ rubricItem }) {
-  const { correct_answer, key_values } = rubricItem
+export function ExpectedAnswer({ rubricItem }) {
+  const { correct_answer, key_values, final_values, intermediate_values } = rubricItem
+  // Rubrics parsed before the split have only key_values
+  const finals = final_values ?? key_values
   const lines = formatAnswerLines(correct_answer)
   return (
     <div className="bg-blue-50 border border-blue-100 rounded p-2 text-sm text-gray-700">
-      {key_values?.length > 0 && (
-        <p className="font-mono text-blue-700 font-semibold mb-2 text-xs">
-          Key values: {key_values.join(', ')}
+      {finals?.length > 0 && (
+        <p className="font-mono text-blue-700 font-semibold mb-1 text-xs">
+          {final_values ? 'Final answer' : 'Key values'}: {finals.join(', ')}
+        </p>
+      )}
+      {intermediate_values?.length > 0 && (
+        <p className="font-mono text-blue-600 mb-2 text-xs">
+          Key steps: {intermediate_values.join(', ')}
         </p>
       )}
       <div className="font-mono text-xs space-y-1">
@@ -258,29 +265,31 @@ function StatusBadge({ status }) {
 }
 
 /**
- * Direct-overwrite score input. Debounced auto-save: as you type, ~800 ms after you
- * stop, the value persists. Enter / blur / unmount / beforeunload also flush a pending
- * save, so navigating to the next question or closing the tab can't lose an edit.
+ * Score picker limited to the instructor's five rubric levels. Saves as soon as a
+ * level is picked. A score that isn't a level (graded before the rubric change)
+ * shows as a disabled placeholder until the TA picks one.
  */
+// Instructor's rubric: each part gets one of five levels (percent of the part's max).
+const RUBRIC_LEVELS = [
+  { pct: 100, label: 'Correct answer, method documented' },
+  { pct: 75, label: 'Wrong answer, method basically correct' },
+  { pct: 50, label: 'Method not shown, or substantial errors' },
+  { pct: 25, label: 'Method entirely wrong, some effort' },
+  { pct: 0, label: 'No work shown' },
+]
+
 function ScoreInput({ current, max, onSave }) {
-  const [value, setValue] = useState(current)
   const [status, setStatus] = useState('idle')   // 'idle' | 'saving' | 'saved' | 'error'
-  const lastSavedRef = useRef(current)
   const fadeTimerRef = useRef(null)
+  const options = RUBRIC_LEVELS.map((l) => ({ ...l, value: (max * l.pct) / 100 }))
+  const matches = options.some((o) => Math.abs(o.value - current) < 1e-6)
 
-  // Keep value/lastSaved in sync with the source. Do NOT reset status here — the
-  // optimistic update from our own save propagates back via `current`, and resetting
-  // status mid-save would kill the Saving/Saved indicator. `performSave` owns status.
-  useEffect(() => {
-    setValue(current)
-    lastSavedRef.current = current
-  }, [current])
-
-  const performSave = useCallback(async (val) => {
+  const handleChange = async (e) => {
+    const val = parseFloat(e.target.value)
+    if (isNaN(val) || Math.abs(val - current) < 1e-6) return
     setStatus('saving')
     const ok = await onSave(val)
     if (ok) {
-      lastSavedRef.current = val
       setStatus('saved')
       if (fadeTimerRef.current) clearTimeout(fadeTimerRef.current)
       fadeTimerRef.current = setTimeout(
@@ -290,53 +299,21 @@ function ScoreInput({ current, max, onSave }) {
     } else {
       setStatus('error')
     }
-  }, [onSave])
-
-  const { debounced, flush, cancel } = useDebouncedCallback(performSave, SAVE_DEBOUNCE_MS)
-
-  // Flush a pending save when the tab is being closed.
-  useEffect(() => {
-    const h = () => flush()
-    window.addEventListener('beforeunload', h)
-    return () => window.removeEventListener('beforeunload', h)
-  }, [flush])
-
-  const handleChange = (e) => {
-    const raw = e.target.value
-    setValue(raw)
-    const val = parseFloat(raw)
-    if (isNaN(val) || val < 0 || val > max) return    // wait for a valid value
-    if (val === lastSavedRef.current) { cancel(); return }
-    debounced(val)
-  }
-
-  const handleBlur = () => {
-    const val = parseFloat(value)
-    if (isNaN(val) || val < 0 || val > max) {
-      cancel()
-      setValue(lastSavedRef.current)  // revert to last saved good value
-      return
-    }
-    if (val !== lastSavedRef.current) {
-      cancel()
-      performSave(val)   // immediate, don't wait out the rest of the debounce
-    }
   }
 
   return (
     <div className="flex items-center gap-2">
       <label className="text-xs text-gray-500">Score:</label>
-      <input
-        type="number"
-        step="0.5"
-        min={0}
-        max={max}
-        value={value}
+      <select
+        value={matches ? String(options.find((o) => Math.abs(o.value - current) < 1e-6).value) : ''}
         onChange={handleChange}
-        onBlur={handleBlur}
-        onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }}
-        className="w-20 border border-gray-300 rounded px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
-      />
+        className="border border-gray-300 rounded px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400"
+      >
+        {!matches && <option value="" disabled>{current} (not a rubric level)</option>}
+        {options.map((o) => (
+          <option key={o.pct} value={String(o.value)}>{o.value} - {o.label}</option>
+        ))}
+      </select>
       <span className="text-xs text-gray-400">/ {max}</span>
       <StatusBadge status={status} />
     </div>

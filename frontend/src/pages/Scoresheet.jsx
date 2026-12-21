@@ -31,11 +31,11 @@ export default function Scoresheet() {
 
   if (!submission || !assignment) return <p className="text-gray-400 text-sm">Loading...</p>
 
-  const { student_name, student_id, total_score, max_score, finalized, finalized_at, question_grades, graded_at } = submission
+  const {
+    student_name, student_id, total_score, max_score, finalized, finalized_at, question_grades, graded_at,
+    credit_average, professionalism_deduction, late_deduction,
+  } = submission
   const pct = max_score ? Math.round((total_score / max_score) * 100) : null
-  const avgPerQuestion = question_grades.length
-    ? Math.round(question_grades.reduce((s, q) => s + (q.score || 0), 0) / question_grades.length)
-    : 0
 
   return (
     <div className="max-w-3xl mx-auto bg-white">
@@ -78,7 +78,7 @@ export default function Scoresheet() {
           </div>
           <div className="text-right">
             <p className="text-3xl font-bold text-blue-700">{total_score} <span className="text-base font-normal text-gray-400">/ {max_score}</span></p>
-            {pct !== null && <p className="text-sm text-gray-500">{pct}% &middot; avg {avgPerQuestion}/100 per question</p>}
+            {pct !== null && <p className="text-sm text-gray-500">{pct}%</p>}
           </div>
         </div>
 
@@ -99,11 +99,29 @@ export default function Scoresheet() {
         </table>
 
         {/* Footer / total */}
-        <div className="border-t border-gray-300 pt-3 mt-3 flex justify-between items-center">
-          <p className="text-sm text-gray-500">Total ({question_grades.length} questions)</p>
-          <p className="text-xl font-bold text-blue-700">
-            {total_score} <span className="text-sm font-normal text-gray-400">/ {max_score}</span>
-          </p>
+        <div className="border-t border-gray-300 pt-3 mt-3 flex flex-col gap-1 text-sm">
+          {credit_average != null && (
+            <>
+              <div className="flex justify-between text-gray-600">
+                <span>Credit average (each problem's parts averaged, rounded up; problems averaged)</span>
+                <span>{credit_average}</span>
+              </div>
+              <div className="flex justify-between text-gray-600">
+                <span>Professionalism deduction (P)</span>
+                <span>− {professionalism_deduction ?? 0}</span>
+              </div>
+              <div className="flex justify-between text-gray-600">
+                <span>Late deduction (T)</span>
+                <span>− {late_deduction ?? 0}</span>
+              </div>
+            </>
+          )}
+          <div className="flex justify-between items-center pt-1">
+            <p className="text-gray-500">Grade</p>
+            <p className="text-xl font-bold text-blue-700">
+              {total_score} <span className="text-sm font-normal text-gray-400">/ {max_score}</span>
+            </p>
+          </div>
         </div>
       </div>
     </div>

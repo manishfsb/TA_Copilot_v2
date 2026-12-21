@@ -18,7 +18,8 @@ const BLANK_ITEM = {
   correct_answer: '',
   answer_type: 'mixed',
   gradeable: true,
-  key_values: [],
+  final_values: [],
+  intermediate_values: [],
   max_score: 100.0,
 }
 
@@ -243,7 +244,6 @@ function RubricRow({ item, expanded, onToggleExpand, onChange, onDelete }) {
       {/* Expanded correct answer editor */}
       {expanded && (
         <div className="px-4 pb-4 border-t border-gray-100 pt-3 flex flex-col gap-2">
-          <label className="text-xs font-medium text-gray-500">Correct answer (Claude's extraction - edit if wrong)</label>
           <textarea
             rows={4}
             value={item.correct_answer}

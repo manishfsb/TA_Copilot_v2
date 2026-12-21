@@ -62,8 +62,9 @@ export default function Results() {
         prevScore = g.score
         return { ...g, score: newScore, flagged: false }
       })
-      const next_total = next_grades.reduce((sum, g) => sum + (g.score ?? 0), 0)
-      return { ...prev, question_grades: next_grades, total_score: next_total }
+      // The grade (problem averages minus deductions) is computed on the server;
+      // the header total updates from its response below.
+      return { ...prev, question_grades: next_grades }
     })
 
     try {
@@ -72,6 +73,8 @@ export default function Results() {
         { method: 'PATCH' },
       )
       if (!res.ok) throw new Error('override failed')
+      const data = await res.json()
+      setSubmission((prev) => (prev ? { ...prev, total_score: data.new_total } : prev))
       fetchSubmission()   // reconcile server-recomputed flags/status
       return true
     } catch {
@@ -80,8 +83,7 @@ export default function Results() {
         const next_grades = prev.question_grades.map((g) =>
           g.question_key === questionKey ? { ...g, score: prevScore } : g
         )
-        const next_total = next_grades.reduce((sum, g) => sum + (g.score ?? 0), 0)
-        return { ...prev, question_grades: next_grades, total_score: next_total }
+        return { ...prev, question_grades: next_grades }
       })
       return false
     }
@@ -124,7 +126,8 @@ export default function Results() {
   const {
     student_name, student_id, total_score, max_score, flagged, flag_reason,
     question_grades, graded_at, assignment_id, finalized, finalized_at, status,
-    current_question_label, submitted_at
+    current_question_label, submitted_at,
+    credit_average, professionalism_deduction, late, late_deduction
   } = submission
 
   // Active grading state - show the animated loader with live progress
@@ -145,6 +148,19 @@ export default function Results() {
     )
   }
   const pct = max_score ? Math.round((total_score / max_score) * 100) : null
+
+  const handleLate = async (nextLate) => {
+    const res = await fetch(
+      `${API}/grades/submission/${submissionId}/late?late=${nextLate}`,
+      { method: 'PATCH' },
+    )
+    if (res.ok) {
+      fetchSubmission()
+    } else {
+      const data = await res.json().catch(() => ({}))
+      alert(data.detail || 'Could not update late status')
+    }
+  }
 
   const handleRegrade = async () => {
     if (!window.confirm('Re-grade this submission against the current rubric? Existing scores will be replaced.')) return
@@ -198,10 +214,25 @@ export default function Results() {
           {pct !== null && (
             <div className="text-right flex-shrink-0">
               <p className="text-3xl font-bold text-blue-700">{total_score}</p>
-              <p className="text-sm text-gray-400">/ {max_score} pts ({pct}%)</p>
+              <p className="text-sm text-gray-400">/ {max_score}</p>
+              {credit_average != null && (
+                <p className="text-xs text-gray-500 mt-1">
+                  Credit average {credit_average} − P {professionalism_deduction ?? 0} − T {late_deduction ?? 0}
+                </p>
+              )}
             </div>
           )}
         </div>
+
+        <label className="mt-3 inline-flex items-center gap-2 text-sm text-gray-700">
+          <input
+            type="checkbox"
+            checked={!!late}
+            disabled={finalized}
+            onChange={(e) => handleLate(e.target.checked)}
+          />
+          Submitted late (−10 points)
+        </label>
 
         {flagged && (
           <div className="mt-4 bg-red-50 border border-red-200 rounded-lg px-3 py-2 text-sm text-red-700">
